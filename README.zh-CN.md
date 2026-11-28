@@ -198,8 +198,18 @@ stdio MCP 仅在显式传入 `--stdio` 时启用，绝不会根据 stdin 推断�
 | `checkpoint` | 保存、读取、列出、删除内存快照。绝不触碰磁盘存档。 |
 | `input` | 原始引擎按键（`button`、`hold_ms`），可精确控制按住时长。`effect.effective` 说明这次按键是否真的产生了变化（包括自绘窗口里的光标移动）；`effect.window` 给出按键后光标所在的窗口、`index` 与 `selected`。菜单被消息/事件挡住或场景禁用时返回 `reason: "input_swallowed"` 与 `blocked_by`。存档界面未选槽时按 `ok` 返回 `save_slot_not_chosen`。 |
 | `log` | 轮询事件日志：消息、选项、传送、场景切换、战斗开始/结束，以及队员与敌人的状态和装备变化。台词中出现「〜が必要」「〜しなければ」「〜すると良い」这类要求时会额外记一条 `hint`。过场在同一张地图内直接改动玩家位置时，会记一条 `transfer_by_event`（含 `from`、`to` 与正在执行的事件 `event_id`），旧坐标目标因此可见地失效。 |
-| `game_data` | 只读的数据库与进度查询。`kind: "switches"` / `"variables"` 默认只列有名字的条目（`id`、`name`、当前值），`all: true` 连无名条目一起给，`ids` 可指定编号；有名字的开关/变量通常就是任务与剧情状态。`kind: "items"` / `"weapons"` / `"armors"` / `"skills"` 用 `ids` 精确读取（含帮助文本），或用 `query` 搜索名称、描述与备注（帮助文本常直接写用途或条件）；两者都不给时返回紧凑的 id/name 索引。`kind: "shop"` 配合 `event_id` 列出该商店事件的商品：类别、id、名称和实际价格。会同时读取 `302` 与后续 `605` 商品，并返回所有带商品的页（`pages[]`：`page_index`、`active`、`trigger`、`conditions` 与该页商品），条件页的货架也能看到；`effect.goods` 取激活页的商品（若它有），否则取第一个有商品的页；`effect.page` 与 `effect.source`（`active_page` / `other_page`）说明来自哪一页。通过脚本而非商店指令设置的商品不可见。 |
+| `game_data` | 只读的数据库与进度查询。`kind: "switches"` / `"variables"` 默认只列有名字的条目（`id`、`name`、当前值），`all: true` 连无名条目一起给，`ids` 可指定编号；有名字的开关/变量通常就是任务与剧情状态。`kind: "items"` / `"weapons"` / `"armors"` / `"skills"` / `"enemies"` / `"states"` 用 `ids` 精确读取，或用 `query` 搜索名称、描述与备注。技能会返回目标范围、命中/伤害类型、属性与效果；敌人会返回基础参数、经验/金币、掉落、数据库行动模式和特性描述；状态会返回限制、解除规则、消息和特性描述。这些是数据库定义，插件可能改变运行时行为；不传 `ids` 或 `query` 时返回紧凑的 id/name 索引。`kind: "shop"` 配合 `event_id` 列出该商店事件的商品：类别、id、名称和实际价格。会同时读取 `302` 与后续 `605` 商品，并返回所有带商品的页（`pages[]`：`page_index`、`active`、`trigger`、`conditions` 与该页商品），条件页的货架也能看到；`effect.goods` 取激活页的商品（若它有），否则取第一个有商品的页；`effect.page` 与 `effect.source`（`active_page` / `other_page`）说明来自哪一页。通过脚本而非商店指令设置的商品不可见。 |
 | `note` | 桥接机器上的持久笔记，按游戏标题分组。写入是原子的，并保留上一份副本；文件损坏时会在 `warnings` 里报告、保留损坏副本，并尽可能从备份恢复。`key: "objective"` 的值会出现在每次 `observe` 的 `objective` 字段里。例：`{"action":"set","key":"objective","text":"凑够 2000G 登记公会；出城前先买武器"}`。 |
+| `progress` | 自动推进确定性的游戏流程，直到下一个需要 Agent 决策的节点。它会推进普通对话和战斗结算/日志，但会停在剧情选项、战斗指令、菜单/自定义 UI 或稳定地图；不会替 Agent 选择选项、战斗行动或移动目标。 |
+| `playthrough` | 结构化持久 Campaign，按游戏标题与 `campaign_id` 隔离，保存最终目标、阶段目标、已验证事实/规则、假设、失败方案、尝试记录和下一步。`resume` 恢复记录并在游戏连接时获取新观察；`update` 合并字段；`append` 追加一条知识或策略记录。 |
+
+### 完整游玩工作流
+
+长流程游玩建议安装可移植 Agent Skill：`skills/rpgmaker-mv-player/SKILL.md`（客户端需支持 Agent Skills 格式）。每轮决策开始先调用 `playthrough` 的 `resume` 恢复 Campaign，再调用 `progress` 推进到决策点。Skill 说明如何组合现有低层工具完成探索、战斗、恢复和有证据的规则记忆。
+
+常见的 `effect.decision.type` 包括 `choice_required`、`battle_command_required`、`map_action_required`、`map_ui_required` 和 `scene_action_required`。预算耗尽、无法读取的消息、仍在运行的场景以及结果未知的超时也会明确返回。
+
+`progress` 是流程编排器，不是自主玩家：它不会选择剧情选项、战斗指令、菜单项目或移动目标。`playthrough` 保存由 Agent 提交的知识，也不会自行推断目标已经完成。只有游戏证据足够时，才将目标标记为 `completed`。
 
 ### 错误原因
 

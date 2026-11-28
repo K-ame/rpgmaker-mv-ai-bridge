@@ -52,7 +52,7 @@
     'use strict';
 
     var PLUGIN_NAME = 'MV_AI_Bridge';
-    var VERSION = '0.2.0';
+    var VERSION = '0.3.0';
     var PROTO = 1;
 
     var params = PluginManager.parameters(PLUGIN_NAME) || {};
@@ -4053,6 +4053,8 @@
         if (kind === 'weapons') return safe(function () { return $dataWeapons; }, null);
         if (kind === 'armors') return safe(function () { return $dataArmors; }, null);
         if (kind === 'skills') return safe(function () { return $dataSkills; }, null);
+        if (kind === 'enemies') return safe(function () { return $dataEnemies; }, null);
+        if (kind === 'states') return safe(function () { return $dataStates; }, null);
         return null;
     }
 
@@ -4066,8 +4068,145 @@
         } else if (kind === 'weapons' || kind === 'armors') {
             if (typeof entry.price === 'number') out.price = entry.price;
         } else if (kind === 'skills') {
+            var scopes = {
+                0: 'none', 1: 'one_enemy', 2: 'all_enemies',
+                3: 'random_1_enemy', 4: 'random_2_enemies',
+                5: 'random_3_enemies', 6: 'random_4_enemies',
+                7: 'one_ally', 8: 'all_allies', 9: 'one_dead_ally',
+                10: 'all_dead_allies', 11: 'user'
+            };
+            var hitTypes = { 0: 'certain', 1: 'physical', 2: 'magical' };
+            var damageTypes = {
+                0: 'none', 1: 'hp_damage', 2: 'mp_damage',
+                3: 'hp_recovery', 4: 'mp_recovery', 5: 'hp_drain', 6: 'mp_drain'
+            };
+            var elements = safe(function () { return $dataSystem.elements; }, []);
+            var damage = entry.damage || {};
+            out.stype_id = entry.stypeId;
+            out.scope = entry.scope;
+            out.scope_name = scopes[entry.scope] || 'unknown';
+            out.occasion = entry.occasion;
             out.mp_cost = entry.mpCost || 0;
             out.tp_cost = entry.tpCost || 0;
+            out.success_rate = entry.successRate;
+            out.hit_type = entry.hitType;
+            out.hit_type_name = hitTypes[entry.hitType] || 'unknown';
+            out.damage_type = damage.type;
+            out.damage_type_name = damageTypes[damage.type] || 'unknown';
+            out.element_id = damage.elementId;
+            out.element_name = damage.elementId === -1
+                ? 'normal_attack'
+                : (elements && elements[damage.elementId] ? String(elements[damage.elementId]) : null);
+            out.repeats = entry.repeats || 1;
+            var effectNames = {
+                11: 'recover_hp', 12: 'recover_mp', 13: 'gain_tp',
+                21: 'add_state', 22: 'remove_state', 31: 'add_buff',
+                32: 'add_debuff', 33: 'remove_buff', 34: 'remove_debuff',
+                41: 'special', 42: 'grow', 43: 'learn_skill', 44: 'common_event'
+            };
+            out.effects = (entry.effects || []).map(function (effect) {
+                return {
+                    code: effect.code,
+                    name: effectNames[effect.code] || 'unknown',
+                    data_id: effect.dataId,
+                    value1: effect.value1,
+                    value2: effect.value2
+                };
+            });
+        } else if (kind === 'enemies') {
+            var paramNames = ['mhp', 'mmp', 'atk', 'def', 'mat', 'mdf', 'agi', 'luk'];
+            var params = {};
+            for (var pi = 0; pi < paramNames.length; pi++) {
+                if (entry.params && typeof entry.params[pi] === 'number') params[paramNames[pi]] = entry.params[pi];
+            }
+            out.params = params;
+            out.exp = typeof entry.exp === 'number' ? entry.exp : 0;
+            out.gold = typeof entry.gold === 'number' ? entry.gold : 0;
+            var skills = safe(function () { return $dataSkills; }, []);
+            var conditionNames = {
+                0: 'always', 1: 'turn', 2: 'hp_rate',
+                3: 'mp_rate', 4: 'state', 5: 'party_level', 6: 'switch'
+            };
+            out.actions = (entry.actions || []).map(function (action) {
+                var skill = skills && skills[action.skillId];
+                return {
+                    skill_id: action.skillId,
+                    skill_name: skill ? String(skill.name) : null,
+                    rating: action.rating,
+                    condition_type: action.conditionType,
+                    condition_name: conditionNames[action.conditionType] || 'unknown',
+                    condition_param1: action.conditionParam1,
+                    condition_param2: action.conditionParam2
+                };
+            });
+            out.drops = (entry.dropItems || []).filter(function (drop) {
+                return drop && drop.kind && drop.dataId;
+            }).map(function (drop) {
+                var dropKind = drop.kind === 1 ? 'items' : drop.kind === 2 ? 'weapons' : drop.kind === 3 ? 'armors' : null;
+                var table = dropKind ? databaseTable(dropKind) : null;
+                var item = table && table[drop.dataId];
+                return {
+                    kind: dropKind,
+                    id: drop.dataId,
+                    name: item ? String(item.name) : null,
+                    denominator: drop.denominator
+                };
+            });
+            var traitNames = {
+                11: 'element_rate', 12: 'debuff_rate', 13: 'state_rate', 14: 'state_resist',
+                21: 'parameter_rate', 22: 'xparam', 23: 'sparam',
+                31: 'attack_element', 32: 'attack_state', 33: 'attack_speed', 34: 'attack_times',
+                41: 'add_skill_type', 42: 'seal_skill_type', 43: 'add_skill', 44: 'seal_skill',
+                51: 'equip_weapon_type', 52: 'equip_armor_type', 53: 'lock_equip',
+                54: 'seal_equip', 55: 'slot_type', 61: 'action_plus',
+                62: 'special_flag', 63: 'collapse_type', 64: 'party_ability'
+            };
+            out.traits = (entry.traits || []).map(function (trait) {
+                return {
+                    code: trait.code,
+                    name: traitNames[trait.code] || 'unknown',
+                    data_id: trait.dataId,
+                    value: trait.value
+                };
+            });
+        } else if (kind === 'states') {
+            var restrictions = {
+                0: 'none', 1: 'cannot_move', 2: 'attack_enemy',
+                3: 'attack_ally', 4: 'attack_anyone'
+            };
+            out.restriction = entry.restriction;
+            out.restriction_name = restrictions[entry.restriction] || 'unknown';
+            out.priority = entry.priority;
+            out.remove_at_battle_end = !!entry.removeAtBattleEnd;
+            out.auto_removal_timing = entry.autoRemovalTiming;
+            out.min_turns = entry.minTurns;
+            out.max_turns = entry.maxTurns;
+            out.remove_by_damage = !!entry.removeByDamage;
+            out.chance_by_damage = entry.chanceByDamage;
+            out.remove_by_walking = !!entry.removeByWalking;
+            out.steps_to_remove = entry.stepsToRemove;
+            out.messages = {
+                affected: cleanText(entry.message1 || ''),
+                already_affected: cleanText(entry.message2 || ''),
+                removed: cleanText(entry.message4 || '')
+            };
+            var stateTraitNames = {
+                11: 'element_rate', 12: 'debuff_rate', 13: 'state_rate', 14: 'state_resist',
+                21: 'parameter_rate', 22: 'xparam', 23: 'sparam',
+                31: 'attack_element', 32: 'attack_state', 33: 'attack_speed', 34: 'attack_times',
+                41: 'add_skill_type', 42: 'seal_skill_type', 43: 'add_skill', 44: 'seal_skill',
+                51: 'equip_weapon_type', 52: 'equip_armor_type', 53: 'lock_equip',
+                54: 'seal_equip', 55: 'slot_type', 61: 'action_plus',
+                62: 'special_flag', 63: 'collapse_type', 64: 'party_ability'
+            };
+            out.traits = (entry.traits || []).map(function (trait) {
+                return {
+                    code: trait.code,
+                    name: stateTraitNames[trait.code] || 'unknown',
+                    data_id: trait.dataId,
+                    value: trait.value
+                };
+            });
         }
         return out;
     }
@@ -4174,7 +4313,7 @@
             if (entries.length > max) entries = entries.slice(0, max);
             return { kind: kind, named_only: !args.all, entries: entries, total: total };
         }
-        if (kind === 'items' || kind === 'weapons' || kind === 'armors' || kind === 'skills') {
+        if (kind === 'items' || kind === 'weapons' || kind === 'armors' || kind === 'skills' || kind === 'enemies' || kind === 'states') {
             var table = databaseTable(kind);
             if (!table) throw new Error('database_not_loaded');
             var asked = Array.isArray(args.ids) ? args.ids : null;

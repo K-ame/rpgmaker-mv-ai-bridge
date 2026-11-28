@@ -1,6 +1,6 @@
 {
   "name": "mv-ai-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Let AI agents play RPG Maker MV games through native MCP.",
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,8 @@
     "README.md",
     "README.zh-CN.md",
     "README.ja.md",
-    "LICENSE"
+    "LICENSE",
+    "skills"
   ],
   "engines": {
     "node": ">=20"

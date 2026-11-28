@@ -86,6 +86,80 @@ function openGame(port, { title = 'Mock Game', slowWalk = 300 } = {}) {
   });
 }
 
+function openProgressGame(port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/game?token=${TOKEN}`);
+    let currentState = {
+      ...STATE,
+      settled: false,
+      message: {
+        active: true,
+        text: 'The gate opens.',
+        waiting_for: 'ok',
+        choices: null,
+        index: null,
+        speaker: 'Guard',
+      },
+    };
+    ws.once('error', reject);
+    ws.once('open', () => {
+      ws.send(JSON.stringify({ t: 'hello', proto: 1, game: { title: 'Progress Test', rpgmaker: '1.6.1' } }));
+      ws.send(JSON.stringify({ t: 'state', state: currentState }));
+      ws.on('message', (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(raw.toString());
+        } catch {
+          return;
+        }
+        if (msg.t !== 'cmd') return;
+        const reply = (result = {}) => ws.send(JSON.stringify({
+          t: 'reply',
+          id: msg.id,
+          result: {
+            ok: true,
+            status: 'done',
+            action: msg.action,
+            effect: null,
+            interrupted_by: null,
+            reason: null,
+            tick: currentState.tick,
+            state: currentState,
+            new_log: [],
+            warnings: [],
+            ...result,
+          },
+        }));
+        if (msg.action === 'observe') {
+          reply({ state: currentState, effect: { scene: currentState.scene } });
+        } else if (msg.action === 'advance') {
+          currentState = {
+            ...STATE,
+            settled: false,
+            tick: STATE.tick + 1,
+            message: {
+              active: true,
+              text: 'Choose a path.',
+              waiting_for: 'choice',
+              choices: ['North', 'South'],
+              index: 0,
+              speaker: null,
+            },
+            choices: { visible: true, index: 0, items: ['North', 'South'] },
+          };
+          reply({
+            state: currentState,
+            effect: { pages: ['The gate opens.'], advanced_text: [], stop: 'choice', choices: ['North', 'South'] },
+          });
+        } else {
+          reply({ effect: { echoed: msg.args } });
+        }
+      });
+      resolve(ws);
+    });
+  });
+}
+
 async function connectMcp(url, token = TOKEN) {
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
@@ -103,14 +177,103 @@ after(async () => {
   await server.close();
 });
 
-test('exposes the 19 gameplay tools', async () => {
+test('exposes the 21 gameplay tools', async () => {
   const client = await connectMcp(server.url);
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
     'advance', 'back', 'battle', 'checkpoint', 'game_data', 'go_to', 'input', 'interact', 'list_events',
-    'log', 'look', 'manage', 'note', 'observe', 'select', 'talk_to', 'title', 'wait', 'walk',
+    'log', 'look', 'manage', 'note', 'observe', 'playthrough', 'progress', 'select', 'talk_to', 'title', 'wait', 'walk',
   ]);
+  await client.close();
+});
+
+test('progress advances ordinary dialogue and stops at the next choice', async () => {
+  const game = await openProgressGame(port);
+  const client = await connectMcp(server.url);
+
+  const res = await client.callTool({ name: 'progress', arguments: { max_wait_ms: 500 } });
+  assert.equal(res.isError, false);
+  assert.equal(res.structuredContent.action, 'progress');
+  assert.equal(res.structuredContent.status, 'done');
+  assert.equal(res.structuredContent.effect.decision.type, 'choice_required');
+  assert.equal(res.structuredContent.effect.decision.next_tool, 'select');
+  assert.deepEqual(res.structuredContent.effect.pages, ['The gate opens.']);
+  assert.deepEqual(res.structuredContent.state.choices.items, ['North', 'South']);
+
+  await client.close();
+  game.close();
+  await wait(100);
+});
+
+test('progress stops on a settled map instead of choosing a movement action', async () => {
+  const game = await openGame(port);
+  const client = await connectMcp(server.url);
+
+  const res = await client.callTool({ name: 'progress', arguments: {} });
+  assert.equal(res.isError, false);
+  assert.equal(res.structuredContent.effect.decision.type, 'map_action_required');
+  assert.equal(res.structuredContent.effect.decision.next_tool, 'observe');
+
+  await client.close();
+  game.close();
+  await wait(100);
+});
+
+test('playthrough stores and resumes structured campaign knowledge', async () => {
+  const client = await connectMcp(server.url);
+  const started = await client.callTool({
+    name: 'playthrough',
+    arguments: {
+      action: 'start',
+      game: 'Campaign Test',
+      campaign_id: 'main',
+      goal: 'Complete the main story',
+    },
+  });
+  assert.equal(started.isError, false);
+  assert.equal(started.structuredContent.effect.campaign.goal.description, 'Complete the main story');
+
+  const updated = await client.callTool({
+    name: 'playthrough',
+    arguments: {
+      action: 'update',
+      game: 'Campaign Test',
+      campaign_id: 'main',
+      patch: { next_step: 'Find the north gate key', objectives: [{ id: 'key', status: 'active' }] },
+    },
+  });
+  assert.equal(updated.isError, false);
+  assert.equal(updated.structuredContent.effect.campaign.next_step, 'Find the north gate key');
+
+  const appended = await client.callTool({
+    name: 'playthrough',
+    arguments: {
+      action: 'append',
+      game: 'Campaign Test',
+      campaign_id: 'main',
+      collection: 'rules',
+      entry: { id: 'gate-key', statement: 'The north gate requires the old key.', status: 'verified', evidence: ['event:8/page:1'] },
+    },
+  });
+  assert.equal(appended.isError, false);
+  assert.equal(appended.structuredContent.effect.campaign.knowledge.rules.length, 1);
+
+  const resumed = await client.callTool({
+    name: 'playthrough',
+    arguments: { action: 'resume', game: 'Campaign Test', campaign_id: 'main' },
+  });
+  assert.equal(resumed.isError, false);
+  assert.equal(resumed.structuredContent.effect.found, true);
+  assert.equal(resumed.structuredContent.effect.campaign.next_step, 'Find the north gate key');
+  assert.equal(resumed.structuredContent.effect.campaign.knowledge.rules[0].id, 'gate-key');
+
+  const resetWithoutConfirmation = await client.callTool({
+    name: 'playthrough',
+    arguments: { action: 'reset', game: 'Campaign Test', campaign_id: 'main' },
+  });
+  assert.equal(resetWithoutConfirmation.structuredContent.reason, 'confirmation_required');
+
   await client.close();
 });
 
@@ -368,6 +531,9 @@ test('tool annotations reach the MCP client', async () => {
   assert.equal(byName.walk.annotations.readOnlyHint, false);
   assert.equal(byName.checkpoint.annotations.destructiveHint, true);
   assert.equal(byName.note.annotations.readOnlyHint, false);
+  assert.equal(byName.progress.annotations.readOnlyHint, false);
+  assert.equal(byName.playthrough.annotations.readOnlyHint, false);
+  assert.equal(byName.playthrough.annotations.destructiveHint, true);
   await client.close();
 });
 

@@ -642,6 +642,89 @@ test('game_data searches the database and returns help text', () => {
   assert.deepEqual(index.entries.map((e) => e.name), ['Potion', 'Old Key']);
 });
 
+test('game_data exposes enemy action patterns, skill mechanics and state rules', () => {
+  const { ctx, connect, command } = loadPlugin();
+  ctx.$dataSystem = { elements: [null, 'Fire', 'Ice', 'Thunder'] };
+  ctx.$dataItems = [null, { id: 1, name: 'Potion' }, { id: 2, name: 'Antidote' }];
+  ctx.$dataWeapons = [null];
+  ctx.$dataArmors = [null];
+  ctx.$dataSkills = [
+    null,
+    {
+      id: 1,
+      name: 'Thunder Bolt',
+      description: 'Lightning damage to one enemy.',
+      stypeId: 1,
+      scope: 1,
+      occasion: 1,
+      mpCost: 3,
+      tpCost: 0,
+      successRate: 100,
+      hitType: 2,
+      damage: { type: 1, elementId: 3 },
+      repeats: 1,
+      effects: [{ code: 21, dataId: 4, value1: 1, value2: 0 }],
+    },
+  ];
+  ctx.$dataEnemies = [
+    null,
+    {
+      id: 1,
+      name: 'Cave Slime',
+      params: [100, 20, 10, 5, 0, 5, 8, 3],
+      exp: 5,
+      gold: 2,
+      actions: [{ skillId: 1, rating: 5, conditionType: 0, conditionParam1: 0, conditionParam2: 0 }],
+      dropItems: [{ kind: 1, dataId: 2, denominator: 2 }],
+      traits: [{ code: 11, dataId: 3, value: 0.5 }],
+    },
+  ];
+  ctx.$dataStates = [
+    null,
+    {
+      id: 1,
+      name: 'Poison',
+      restriction: 0,
+      priority: 50,
+      removeAtBattleEnd: false,
+      autoRemovalTiming: 1,
+      minTurns: 1,
+      maxTurns: 3,
+      removeByDamage: true,
+      chanceByDamage: 30,
+      removeByWalking: true,
+      stepsToRemove: 100,
+      message1: 'was poisoned!',
+      message2: 'is already poisoned!',
+      message4: 'recovered from poison.',
+      traits: [{ code: 22, dataId: 4, value: 0.5 }],
+    },
+  ];
+  const ws = connect();
+
+  const enemy = command(ws, 'game_data', { kind: 'enemies', ids: [1] }).effect.entries[0];
+  assert.equal(enemy.name, 'Cave Slime');
+  assert.deepEqual(enemy.params, { mhp: 100, mmp: 20, atk: 10, def: 5, mat: 0, mdf: 5, agi: 8, luk: 3 });
+  assert.equal(enemy.actions[0].skill_name, 'Thunder Bolt');
+  assert.equal(enemy.actions[0].condition_name, 'always');
+  assert.deepEqual(enemy.drops[0], { kind: 'items', id: 2, name: 'Antidote', denominator: 2 });
+  assert.deepEqual(enemy.traits, [{ code: 11, name: 'element_rate', data_id: 3, value: 0.5 }]);
+
+  const skill = command(ws, 'game_data', { kind: 'skills', ids: [1] }).effect.entries[0];
+  assert.equal(skill.scope_name, 'one_enemy');
+  assert.equal(skill.hit_type_name, 'magical');
+  assert.equal(skill.damage_type_name, 'hp_damage');
+  assert.equal(skill.element_name, 'Thunder');
+  assert.deepEqual(skill.effects, [{ code: 21, name: 'add_state', data_id: 4, value1: 1, value2: 0 }]);
+
+  const state = command(ws, 'game_data', { kind: 'states', query: 'poison' }).effect.entries[0];
+  assert.equal(state.restriction_name, 'none');
+  assert.equal(state.min_turns, 1);
+  assert.equal(state.max_turns, 3);
+  assert.equal(state.remove_by_damage, true);
+  assert.deepEqual(state.traits, [{ code: 22, name: 'xparam', data_id: 4, value: 0.5 }]);
+});
+
 test('game_data reads a shop event\'s goods with effective prices', () => {
   const { ctx, connect, command } = loadPlugin();
   ctx.$dataItems = [null, { id: 1, name: 'Potion', price: 50 }];

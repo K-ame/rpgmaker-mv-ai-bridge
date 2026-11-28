@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.3.0
+
+A gameplay workflow release: agents can now advance deterministic game flow to
+the next decision point, persist a structured campaign, and load a portable
+RPG Maker MV Player skill.
+
+### Gameplay workflow
+
+- New `progress` tool advances ordinary map dialogue and battle resolution/log
+  windows, collecting message pages and stopping at choices, battle commands,
+  menus/custom UI or a settled map. It never chooses story branches, battle
+  commands, menu entries or movement targets.
+- New `playthrough` tool stores campaign goals, stage objectives, evidence-backed
+  facts/rules, hypotheses, failed approaches, attempts and the next step in the
+  existing atomic Notes store. Campaigns are separated by game title and
+  `campaign_id`; resume also obtains a fresh observation when connected.
+- Added the portable Agent Skill at `skills/rpgmaker-mv-player/`, with gameplay,
+  exploration/rule reasoning, combat and recovery guidance.
+
+### Game knowledge
+
+- `game_data` now supports `enemies` and `states`.
+- Skill entries expose scope, hit/damage type, element and effects.
+- Enemy entries expose base parameters, EXP/gold, drop definitions and database
+  action patterns and trait descriptors; state entries expose restrictions,
+  removal rules, messages and trait descriptors.
+- Database descriptions are explicitly identified as configured MV data; game
+  plugins may change runtime behavior.
+
+### Compatibility
+
+- The WebSocket protocol remains at version 1; the new workflow tools are
+  bridge-side orchestration and do not require a protocol handshake change.
+- Existing low-level gameplay tools and their argument schemas remain available.
+- Added regression coverage for progress decision stops, campaign persistence,
+  and enemy/skill/state database lookups.
+
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [日本語](CHANGELOG.ja.md)
 
 ## v0.2.0

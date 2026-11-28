@@ -94,6 +94,23 @@ export function createMcpServer(core: BridgeCore): McpServer {
   );
 
   register(
+    'progress',
+    'Progress to next decision',
+    'Advance deterministic game flow until the next point that needs an agent decision. It automatically advances ordinary map dialogue and battle resolution/log windows, collecting every readable message page, but never chooses story options, battle commands, menu entries or raw inputs. It stops at choices, number/item input, battle command selection, menus/custom UI, or a settled map. Use it at the start of a gameplay loop; then decide what to do from effect.decision and state. max_steps limits advance calls, max_pages limits collected message pages, and max_wait_ms bounds polling while an event, transfer or movement is still running. A timeout or unknown outcome requires observe before any retry. ' +
+      ENVELOPE_NOTE,
+    {
+      max_steps: z.number().int().min(1).max(50).optional().describe('Maximum internal advance calls. Default 12.'),
+      max_pages: z.number().int().min(1).max(200).optional().describe('Maximum message/battle-log pages collected across the call. Default 40.'),
+      max_wait_ms: z.number().int().min(0).max(60000).optional().describe('Maximum polling time while the game is between decision points. Default 10000 ms.'),
+      page_delay_ms: z.number().int().min(0).max(10000).optional().describe('Display time for each dialogue page while advancing. Default 1200 ms.'),
+      auto_advance_dialogue: z.boolean().optional().describe('Advance ordinary message pages automatically. Default true. Choices and input prompts always stop.'),
+      auto_advance_battle: z.boolean().optional().describe('Advance battle animations/logs and victory windows, but never choose a battle command. Default true.'),
+      radius,
+    },
+    MUTATING,
+  );
+
+  register(
     'look',
     'Look around',
     'Return a local map grid around the player as a compact character map: "@" you, "E" event, "." walkable, "#" blocked. ' +
@@ -144,9 +161,12 @@ export function createMcpServer(core: BridgeCore): McpServer {
       'kind "switches" or "variables" lists named entries only by default (id, name, current value); pass all:true to ' +
       'include unnamed ones and ids to select specific ids. Named switches and variables usually hold quest and story ' +
       'state, so this shows what the game is waiting for. ' +
-      'kind "items", "weapons", "armors" or "skills" looks up database entries: pass ids for exact entries with help ' +
-      'text, or query to search names, descriptions and notes (help text often states a usage or a requirement). ' +
-      'With neither, it returns a compact id/name index (limit defaults to 120). ' +
+      'kind "items", "weapons", "armors", "skills", "enemies" or "states" looks up database entries: pass ids for exact ' +
+      'entries with help text, or query to search names, descriptions and notes. Skills include scope, hit/damage type, ' +
+      'element and effects; enemies include base parameters, EXP/gold, drops and database action patterns; states include ' +
+      'restriction, removal rules, messages and raw trait descriptors. These are database definitions, not a promise that ' +
+      'a plugin has not changed their runtime behavior. With neither ids nor query, it returns a compact id/name index ' +
+      '(limit defaults to 120). ' +
       'kind "shop" needs event_id and lists that shop event\'s goods with kind, id, name and effective price. It ' +
       'reads both the 302 goods and the 605 additions, and returns every page that has goods (pages[] with ' +
       'page_index, active, trigger, conditions and its own goods), so a condition-gated shop page is visible too; ' +
@@ -156,7 +176,7 @@ export function createMcpServer(core: BridgeCore): McpServer {
       ENVELOPE_NOTE,
     {
       kind: z
-        .enum(['switches', 'variables', 'items', 'weapons', 'armors', 'skills', 'shop'])
+        .enum(['switches', 'variables', 'items', 'weapons', 'armors', 'skills', 'enemies', 'states', 'shop'])
         .describe('What to read.'),
       ids: z
         .array(z.number().int().min(1))
@@ -517,6 +537,46 @@ export function createMcpServer(core: BridgeCore): McpServer {
       text: z.string().optional().describe('Alias for value; handy for plain string notes such as the objective.'),
     },
     MUTATING,
+  );
+
+  register(
+    'playthrough',
+    'Campaign progress',
+    'Persistent structured state for one game campaign. Use resume after a context reset to recover the goal, objectives, verified facts/rules, hypotheses, failed approaches and next step. start creates a campaign (replace:true is required to overwrite one); update shallow-merges supplied sections; append adds or replaces one entry by id in objectives/facts/rules/hypotheses/failed_approaches/attempts; reset requires confirm:true. Campaigns are stored in the existing atomic Notes file, separated by game title and campaign_id. Pass game explicitly when resuming before the game plugin has connected. Keep facts evidence-backed and distinguish hypotheses from verified rules. For campaign_id "default", the top-level goal description is also mirrored to the observe objective note; named campaigns do not overwrite that shared objective.',
+    {
+      action: z.enum(['resume', 'start', 'update', 'append', 'reset']).optional().describe('Campaign operation. Default resume.'),
+      campaign_id: z.string().min(1).max(80).regex(/^[A-Za-z0-9._-]+$/).optional().describe('Campaign identifier. Default "default".'),
+      game: z.string().min(1).max(160).optional().describe('Game title key. Defaults to the currently connected game title.'),
+      goal: z.union([
+        z.string().max(2000),
+        z.object({
+          description: z.string().max(2000).optional(),
+          status: z.enum(['active', 'completed', 'blocked', 'failed', 'unknown']).optional(),
+          evidence: z.array(z.string().max(2000)).max(50).optional(),
+        }).strict(),
+      ]).optional().describe('Initial goal for start. A non-empty description is required.'),
+      replace: z.boolean().optional().describe('Allow start to replace an existing campaign with the same id. Default false.'),
+      confirm: z.boolean().optional().describe('Must be true for reset.'),
+      patch: z.object({
+        goal: z.object({
+          description: z.string().max(2000).optional(),
+          status: z.enum(['active', 'completed', 'blocked', 'failed', 'unknown']).optional(),
+          evidence: z.array(z.string().max(2000)).max(50).optional(),
+        }).strict().optional(),
+        objectives: z.array(z.record(z.unknown())).max(200).optional(),
+        knowledge: z.object({
+          facts: z.array(z.record(z.unknown())).max(200).optional(),
+          rules: z.array(z.record(z.unknown())).max(200).optional(),
+          hypotheses: z.array(z.record(z.unknown())).max(200).optional(),
+        }).strict().optional(),
+        failed_approaches: z.array(z.record(z.unknown())).max(200).optional(),
+        next_step: z.string().max(2000).nullable().optional(),
+        attempts: z.array(z.record(z.unknown())).max(200).optional(),
+      }).strict().optional().describe('Partial campaign fields to update. Arrays replace their corresponding collection.'),
+      collection: z.enum(['objectives', 'facts', 'rules', 'hypotheses', 'failed_approaches', 'attempts']).optional().describe('Collection for append.'),
+      entry: z.record(z.unknown()).optional().describe('One structured entry to append. Reusing its id updates the existing entry.'),
+    },
+    DESTRUCTIVE,
   );
 
   return server;

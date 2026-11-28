@@ -574,6 +574,125 @@ export class NotesStore {
   }
 }
 
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.floor(parsed))) : fallback;
+}
+
+function progressDecision(state: GameState | null): Record<string, unknown> | null {
+  if (!state) return { type: 'state_unavailable', next_tool: 'observe' };
+
+  const raw = state as unknown as Record<string, unknown>;
+  const scene = String(raw.scene || 'none');
+
+  // A custom map overlay can own the next button press even while a message
+  // exists. Stop before `advance` could accidentally confirm that UI.
+  if (scene === 'map') {
+    const mapUi = asRecord(raw.ui);
+    const mapWindows = Array.isArray(mapUi?.windows) ? mapUi.windows : [];
+    if (mapWindows.length) {
+      return { type: 'map_ui_required', next_tool: 'select', windows: mapWindows };
+    }
+  }
+
+  const message = asRecord(raw.message);
+  const messageNeedsAdvance = message?.active === true && String(message.waiting_for || 'ok') === 'ok';
+  if (message?.active === true) {
+    const waitingFor = String(message.waiting_for || 'ok');
+    if (waitingFor === 'choice') {
+      return { type: 'choice_required', next_tool: 'select', choices: message.choices ?? null };
+    }
+    if (waitingFor === 'number') {
+      return {
+        type: 'number_input_required',
+        next_tool: null,
+        hint: 'The current bridge does not provide a dedicated numeric-input action.',
+      };
+    }
+    if (waitingFor === 'item') {
+      return { type: 'item_input_required', next_tool: 'select' };
+    }
+    if (waitingFor !== 'ok') {
+      return { type: 'message_input_required', next_tool: 'observe', waiting_for: waitingFor };
+    }
+    // Ordinary dialogue can be advanced safely; the pages are returned to the agent.
+  }
+
+  const choices = asRecord(raw.choices);
+  if (choices?.visible === true) {
+    return { type: 'choice_required', next_tool: 'select', choices: choices.items ?? null };
+  }
+
+  if (scene === 'battle') {
+    const battle = asRecord(raw.battle);
+    const commandWindows = new Set([
+      'party_command', 'actor_command', 'skill', 'item', 'actor_target', 'enemy_target',
+    ]);
+    const waiting = typeof battle?.waiting === 'string' ? battle.waiting : null;
+    const activeWindow = typeof battle?.active_window === 'string' ? battle.active_window : null;
+    if (!messageNeedsAdvance && (battle?.inputting === true || (waiting && commandWindows.has(waiting)) ||
+        (activeWindow && commandWindows.has(activeWindow)))) {
+      return {
+        type: 'battle_command_required',
+        next_tool: 'battle',
+        actor: battle?.actor ?? null,
+        waiting_for: waiting || activeWindow,
+      };
+    }
+    // Battle animations, action resolution and victory windows are advanced by `advance`.
+    return null;
+  }
+
+  if (scene === 'map') {
+    if (raw.settled === true && !messageNeedsAdvance) {
+      return {
+        type: 'map_action_required',
+        next_tool: 'observe',
+        hint: 'Choose a player-level action from the current state; use look or list_events only when more map detail is needed.',
+      };
+    }
+    // An event, transfer, movement or ordinary message is still running.
+    return null;
+  }
+
+  if (scene === 'none') return null;
+  const ui = asRecord(raw.ui);
+  return {
+    type: 'scene_action_required',
+    scene,
+    next_tool: scene === 'title' ? 'title' : (Array.isArray(ui?.windows) && ui.windows.length ? 'select' : 'observe'),
+    windows: ui?.windows ?? [],
+  };
+}
+
+function defaultCampaign(game: string, campaignId: string, goalDescription: string): Record<string, unknown> {
+  const now = new Date().toISOString();
+  return {
+    schema: 1,
+    campaign_id: campaignId,
+    game,
+    goal: {
+      description: goalDescription,
+      status: 'active',
+      evidence: [],
+    },
+    objectives: [],
+    knowledge: { facts: [], rules: [], hypotheses: [] },
+    failed_approaches: [],
+    next_step: null,
+    attempts: [],
+    created_at: now,
+    updated_at: now,
+  };
+}
+
 export class BridgeCore {
   readonly session = new GameSession();
   readonly notes = new NotesStore();
@@ -601,6 +720,8 @@ export class BridgeCore {
 
   async run(action: string, args: Record<string, unknown>): Promise<Envelope> {
     if (action === 'note') return this.note(args);
+    if (action === 'playthrough') return this.playthrough(args);
+    if (action === 'progress') return this.progress(args);
 
     if (READ_ONLY.has(action)) {
       const env = await this.session.call(action, args);
@@ -624,6 +745,372 @@ export class BridgeCore {
       this.busy = false;
       this.currentAction = null;
     }
+  }
+
+
+  private async progress(args: Record<string, unknown>): Promise<Envelope> {
+    if (this.busy) {
+      const env = errorEnvelope('progress', 'busy', this.session.state);
+      env.effect = {
+        active_action: this.currentAction,
+        hint: 'Another action is still running; wait for its reply before starting progress.',
+      };
+      return env;
+    }
+
+    this.busy = true;
+    this.currentAction = 'progress';
+    const startedAt = Date.now();
+    const maxSteps = boundedInt(args.max_steps, 12, 1, 50);
+    const maxPages = boundedInt(args.max_pages, 40, 1, 200);
+    const maxWaitMs = boundedInt(args.max_wait_ms, 10_000, 0, 60_000);
+    const pageDelayMs = boundedInt(args.page_delay_ms, 1200, 0, 10_000);
+    const radius = boundedInt(args.radius, 8, 0, 50);
+    const autoDialogue = args.auto_advance_dialogue !== false;
+    const autoBattle = args.auto_advance_battle !== false;
+
+    let state: GameState | null = this.session.state;
+    let pagesUsed = 0;
+    let stepsUsed = 0;
+    let pollingElapsedMs = 0;
+    let pollingStartedAt: number | null = null;
+    const pages: string[] = [];
+    const advancedText: unknown[] = [];
+    const steps: Array<Record<string, unknown>> = [];
+    const logs: Envelope['new_log'] = [];
+    const warnings: string[] = [];
+
+    const collect = (env: Envelope): void => {
+      if (Array.isArray(env.new_log)) logs.push(...env.new_log);
+      if (Array.isArray(env.warnings)) warnings.push(...env.warnings);
+      const effect = asRecord(env.effect);
+      if (!effect) return;
+      if (Array.isArray(effect.pages)) {
+        const fresh = effect.pages.filter((page): page is string => typeof page === 'string');
+        pages.push(...fresh);
+        pagesUsed += fresh.length;
+      }
+      if (Array.isArray(effect.advanced_text)) {
+        advancedText.push(...effect.advanced_text);
+        pagesUsed += effect.advanced_text.length;
+      }
+    };
+
+    const finish = (
+      status: Envelope['status'],
+      decision: Record<string, unknown>,
+      reason: string | null = null,
+      cause?: Record<string, unknown>,
+    ): Envelope => {
+      const env: Envelope = {
+        ok: status !== 'error',
+        status,
+        action: 'progress',
+        action_id: null,
+        effect: {
+          decision,
+          pages,
+          advanced_text: advancedText,
+          steps,
+          budget: {
+            max_steps: maxSteps,
+            steps_used: stepsUsed,
+            max_pages: maxPages,
+            pages_used: pagesUsed,
+            max_wait_ms: maxWaitMs,
+            polling_elapsed_ms: pollingElapsedMs +
+              (pollingStartedAt === null ? 0 : Date.now() - pollingStartedAt),
+          },
+          elapsed_ms: Date.now() - startedAt,
+          ...(cause ? { cause } : {}),
+        },
+        interrupted_by: null,
+        reason,
+        tick: state?.tick ?? 0,
+        state,
+        new_log: logs,
+        warnings,
+      };
+      return this.withLateWarnings(env);
+    };
+
+    try {
+      while (true) {
+        const observed = await this.session.call('observe', { radius });
+        collect(observed);
+        state = observed.state;
+
+        if (!observed.ok) {
+          return finish('error', { type: 'observation_failed', next_tool: 'observe' }, observed.reason || 'observe_failed', {
+            phase: 'observe',
+            reason: observed.reason,
+            effect: observed.effect,
+          });
+        }
+
+        const decision = progressDecision(state);
+        if (decision) return finish('done', decision);
+
+        const scene = String((state as unknown as Record<string, unknown> | null)?.scene || 'none');
+        const rawState = state as unknown as Record<string, unknown> | null;
+        const message = asRecord(rawState?.message);
+        const waitingFor = String(message?.waiting_for || 'ok');
+
+        if (scene === 'map' && message?.active === true && waitingFor === 'ok' && !autoDialogue) {
+          return finish('done', {
+            type: 'message_continue_required',
+            next_tool: 'advance',
+            message: message.text ?? '',
+          });
+        }
+
+        const shouldAdvanceDialogue = scene === 'map' && message?.active === true && waitingFor === 'ok';
+        const shouldAdvanceBattle = scene === 'battle';
+        if (shouldAdvanceDialogue || shouldAdvanceBattle) {
+          if (pollingStartedAt !== null) {
+            pollingElapsedMs += Date.now() - pollingStartedAt;
+            pollingStartedAt = null;
+          }
+          if (shouldAdvanceBattle && !autoBattle) {
+            return finish('done', { type: 'battle_resolution_required', next_tool: 'observe' });
+          }
+          if (stepsUsed >= maxSteps) {
+            return finish('partial', { type: 'progress_budget_exhausted', next_tool: 'progress' }, 'max_steps');
+          }
+          if (pagesUsed >= maxPages) {
+            return finish('partial', { type: 'progress_budget_exhausted', next_tool: 'progress' }, 'max_pages');
+          }
+
+          const remainingPages = Math.max(1, maxPages - pagesUsed);
+          const advanced = await this.session.call('advance', {
+            max_pages: Math.min(remainingPages, 100),
+            page_delay_ms: pageDelayMs,
+          });
+          collect(advanced);
+          stepsUsed++;
+          const effect = asRecord(advanced.effect);
+          steps.push({
+            action: 'advance',
+            status: advanced.status,
+            reason: advanced.reason,
+            stop: effect?.stop ?? null,
+            pages: (Array.isArray(effect?.pages) ? effect.pages.length : 0) +
+              (Array.isArray(effect?.advanced_text) ? effect.advanced_text.length : 0),
+            action_id: advanced.action_id ?? null,
+          });
+
+          if (advanced.reason === 'timeout') {
+            return finish('partial', {
+              type: 'outcome_unknown',
+              next_tool: 'observe',
+              action_id: advanced.action_id ?? null,
+              hint: 'The advance call timed out. Observe the game before attempting another action.',
+            }, 'timeout');
+          }
+          if (advanced.reason === 'busy') {
+            return finish('partial', {
+              type: 'game_action_still_running',
+              next_tool: 'progress',
+              active_action: asRecord(advanced.effect)?.active_action ?? null,
+            }, 'busy');
+          }
+          if (!advanced.ok && advanced.reason !== 'needs_command' && advanced.reason !== 'not_in_dialogue_scene') {
+            return finish('error', { type: 'advance_failed', next_tool: 'observe' }, advanced.reason || 'advance_failed', {
+              phase: 'advance',
+              effect: advanced.effect,
+            });
+          }
+          if (effect?.stop === 'message_hidden') {
+            return finish('done', {
+              type: 'unreadable_message',
+              next_tool: 'observe',
+              hint: 'The message window is hidden or rendered outside readable text. Inspect state.message.image_text and pictures.',
+            });
+          }
+          if (advanced.reason === 'max_pages' || effect?.stop === 'max_pages') {
+            return finish('partial', { type: 'progress_budget_exhausted', next_tool: 'progress' }, 'max_pages');
+          }
+          // Re-observe after every advance. A choice, battle command or UI may have appeared.
+          continue;
+        }
+
+        if ((scene === 'map' && rawState?.settled !== true) || scene === 'none') {
+          if (pollingStartedAt === null) pollingStartedAt = Date.now();
+          const elapsed = pollingElapsedMs + (Date.now() - pollingStartedAt);
+          if (elapsed >= maxWaitMs) {
+            return finish('partial', {
+              type: 'scene_still_running',
+              next_tool: 'observe',
+              hint: 'The game has not reached a stable decision point within the polling budget.',
+            }, 'max_wait_ms');
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, maxWaitMs - elapsed))));
+          continue;
+        }
+
+        // A scene not covered by the classifier is surfaced as a decision, never auto-operated.
+        return finish('done', {
+          type: 'scene_action_required',
+          scene,
+          next_tool: 'observe',
+        });
+      }
+    } finally {
+      this.busy = false;
+      this.currentAction = null;
+    }
+  }
+
+  private async playthrough(args: Record<string, unknown>): Promise<Envelope> {
+    const action = String(args.action || 'resume');
+    const campaignId = String(args.campaign_id || 'default').trim();
+    const gameArg = typeof args.game === 'string' ? args.game.trim() : '';
+    const game = gameArg || this.gameKey();
+    if (!campaignId || campaignId.length > 80 || !/^[A-Za-z0-9._-]+$/.test(campaignId)) {
+      return errorEnvelope('playthrough', 'invalid_campaign_id', this.session.state);
+    }
+    const key = `playthrough:${campaignId}`;
+    const stored = this.notes.get(game, key);
+    const existing = asRecord(stored?.value);
+    const now = new Date().toISOString();
+
+    const envelope = (effect: Record<string, unknown>, ok = true, reason: string | null = null): Envelope => ({
+      ok,
+      status: ok ? 'done' : 'error',
+      action: 'playthrough',
+      action_id: null,
+      effect: { game, campaign_id: campaignId, ...effect },
+      interrupted_by: null,
+      reason,
+      tick: this.session.state?.tick ?? 0,
+      state: this.session.state,
+      new_log: [],
+      warnings: this.notes.status().warnings.slice(),
+    });
+
+    if (action === 'resume') {
+      let liveState: GameState | null = this.session.state;
+      let liveStateFresh = false;
+      let liveWarning: string | null = null;
+      if (this.session.connected && !this.busy) {
+        const observed = await this.session.call('observe', { radius: 8 });
+        if (observed.ok) {
+          liveState = observed.state;
+          liveStateFresh = true;
+          this.attachObjective(observed);
+        } else {
+          liveWarning = observed.reason || 'live_observe_failed';
+        }
+      } else if (this.busy) {
+        liveWarning = 'bridge_action_busy';
+      } else if (!this.session.connected) {
+        liveWarning = this.session.connection === 'disconnected' ? 'game_not_connected' : 'game_not_ready';
+      }
+      const env = envelope({
+        found: !!existing,
+        campaign: existing,
+        game_info: this.session.gameInfo,
+        live_state: liveState,
+        live_state_fresh: liveStateFresh,
+        ...(liveWarning ? { live_warning: liveWarning } : {}),
+      });
+      env.state = liveState;
+      env.tick = liveState?.tick ?? 0;
+      return this.withLateWarnings(env);
+    }
+
+    if (action === 'start') {
+      if (existing && args.replace !== true) {
+        return envelope({ found: true, campaign: existing, hint: 'Use replace:true to start over, or choose another campaign_id.' }, false, 'campaign_exists');
+      }
+      const goalArg = args.goal;
+      const goalObject = asRecord(goalArg);
+      const description = typeof goalArg === 'string'
+        ? goalArg.trim()
+        : String(goalObject?.description || '').trim();
+      if (!description) return envelope({ hint: 'A non-empty goal description is required.' }, false, 'missing_goal');
+      const campaign = defaultCampaign(game, campaignId, description);
+      this.notes.set(game, key, campaign);
+      if (campaignId === 'default') this.notes.set(game, 'objective', description);
+      return envelope({ found: true, campaign });
+    }
+
+    if (action === 'reset') {
+      if (args.confirm !== true) return envelope({ hint: 'Pass confirm:true to reset this campaign.' }, false, 'confirmation_required');
+      this.notes.delete(game, key);
+      const objective = this.notes.get(game, 'objective');
+      if (campaignId === 'default' && objective && existing) {
+        const oldGoal = asRecord(existing.goal);
+        if (oldGoal?.description === objective.value) this.notes.delete(game, 'objective');
+      }
+      return envelope({ reset: true, found: false, campaign: null });
+    }
+
+    if (!existing) return envelope({ found: false, hint: 'Start a campaign before updating it.' }, false, 'campaign_not_found');
+
+    const campaign: Record<string, unknown> = { ...existing };
+    if (action === 'update') {
+      const patch = asRecord(args.patch);
+      if (!patch) return envelope({ hint: 'patch must be an object.' }, false, 'invalid_patch');
+      const allowed = new Set(['goal', 'objectives', 'knowledge', 'failed_approaches', 'next_step', 'attempts']);
+      const unknown = Object.keys(patch).filter((field) => !allowed.has(field));
+      if (unknown.length) return envelope({ unknown_fields: unknown }, false, 'unknown_patch_field');
+
+      const goalPatch = asRecord(patch.goal);
+      if (goalPatch) campaign.goal = { ...(asRecord(campaign.goal) || {}), ...goalPatch };
+      for (const field of ['objectives', 'failed_approaches', 'attempts']) {
+        if (patch[field] !== undefined) {
+          if (!Array.isArray(patch[field])) return envelope({ field, hint: 'Expected an array.' }, false, 'invalid_patch');
+          campaign[field] = patch[field];
+        }
+      }
+      const knowledgePatch = asRecord(patch.knowledge);
+      if (knowledgePatch) {
+        const allowedKnowledge = new Set(['facts', 'rules', 'hypotheses']);
+        const unknownKnowledge = Object.keys(knowledgePatch).filter((field) => !allowedKnowledge.has(field));
+        if (unknownKnowledge.length) return envelope({ unknown_fields: unknownKnowledge }, false, 'unknown_knowledge_field');
+        campaign.knowledge = { ...(asRecord(campaign.knowledge) || {}), ...knowledgePatch };
+      }
+      if (patch.next_step !== undefined) campaign.next_step = patch.next_step;
+    } else if (action === 'append') {
+      const collection = String(args.collection || '');
+      const entry = asRecord(args.entry);
+      if (!entry) return envelope({ hint: 'entry must be an object.' }, false, 'invalid_entry');
+      const sectionMap: Record<string, { parent: string; child?: string }> = {
+        objectives: { parent: 'objectives' },
+        facts: { parent: 'knowledge', child: 'facts' },
+        rules: { parent: 'knowledge', child: 'rules' },
+        hypotheses: { parent: 'knowledge', child: 'hypotheses' },
+        failed_approaches: { parent: 'failed_approaches' },
+        attempts: { parent: 'attempts' },
+      };
+      const target = sectionMap[collection];
+      if (!target) return envelope({ collection }, false, 'invalid_collection');
+      const parent = target.child ? (asRecord(campaign[target.parent]) || {}) : campaign;
+      const list = Array.isArray(parent[target.child || target.parent]) ? [...(parent[target.child || target.parent] as unknown[])] : [];
+      const entryId = typeof entry.id === 'string' && entry.id ? entry.id : `entry-${Date.now().toString(36)}-${list.length}`;
+      const item = { ...entry, id: entryId, recorded_at: entry.recorded_at || now };
+      const previous = list.findIndex((candidate) => asRecord(candidate)?.id === entryId);
+      if (previous >= 0) list[previous] = item;
+      else list.push(item);
+      if (list.length > 200) return envelope({ collection, limit: 200 }, false, 'collection_limit');
+      parent[target.child || target.parent] = list;
+      if (target.child) campaign[target.parent] = parent;
+    } else {
+      return envelope({ action }, false, 'invalid_action');
+    }
+
+    campaign.updated_at = now;
+    const serialized = JSON.stringify(campaign);
+    if (Buffer.byteLength(serialized, 'utf8') > 128 * 1024) {
+      return envelope({ limit_bytes: 128 * 1024 }, false, 'campaign_too_large');
+    }
+    this.notes.set(game, key, campaign);
+    const updatedGoal = asRecord(campaign.goal);
+    if (campaignId === 'default' && typeof updatedGoal?.description === 'string' && updatedGoal.description.trim()) {
+      this.notes.set(game, 'objective', updatedGoal.description);
+    }
+    return envelope({ found: true, campaign });
   }
 
   private note(args: Record<string, unknown>): Envelope {
