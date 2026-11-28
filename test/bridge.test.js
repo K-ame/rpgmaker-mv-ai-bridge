@@ -185,6 +185,8 @@ test('exposes the 21 gameplay tools', async () => {
     'advance', 'back', 'battle', 'checkpoint', 'game_data', 'go_to', 'input', 'interact', 'list_events',
     'log', 'look', 'manage', 'note', 'observe', 'playthrough', 'progress', 'select', 'talk_to', 'title', 'wait', 'walk',
   ]);
+  const battle = tools.find((tool) => tool.name === 'battle');
+  assert.match(battle.description, /committed.*not.*resolved/i);
   await client.close();
 });
 

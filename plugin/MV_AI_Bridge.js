@@ -52,7 +52,7 @@
     'use strict';
 
     var PLUGIN_NAME = 'MV_AI_Bridge';
-    var VERSION = '0.3.0';
+    var VERSION = '0.3.1';
     var PROTO = 1;
 
     var params = PluginManager.parameters(PLUGIN_NAME) || {};

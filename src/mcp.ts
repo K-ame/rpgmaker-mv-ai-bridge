@@ -358,7 +358,10 @@ export function createMcpServer(core: BridgeCore): McpServer {
       'policy "attack" (default) attacks every actor, policy "skill_first" casts the first usable skill while the ' +
       'actor\'s MP allows and falls back to attack. Neither heals or reacts to a downed member, so use auto for trash ' +
       'fights only. The single-turn actions (attack/skill/guard/item/escape) issue exactly one command for the actor ' +
-      'who is currently inputting and return as soon as the game commits it; call observe again to see the result and ' +
+      'who is currently inputting and return as soon as the game commits it. In a turn-based battle, committed means ' +
+      'the command is queued, not that its effects have resolved. Other living actors may still need commands before ' +
+      'the turn executes; use observe to identify the next actor, then verify HP, states and items after the turn ' +
+      'resolves. ' +
       'to command the next actor. The actor command window lists attack, one entry per skill type, guard and item. ' +
       'command_index selects an entry verbatim; otherwise action selects it by symbol, then by the visible label ' +
       '(攻撃/たたかう/attack and friends), and for attack only by the first enabled command. skill_type_index picks ' +

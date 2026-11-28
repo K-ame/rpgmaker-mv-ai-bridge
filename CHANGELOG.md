@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1
+
+Fixes `progress` stopping on closed map-scene window shells and the display-only
+`Window_NameBox`. Active or open map windows still stop progress so the agent
+can handle choices, number input, event item selection, menus and custom UI.
+
 ## v0.3.0
 
 A gameplay workflow release: agents can now advance deterministic game flow to

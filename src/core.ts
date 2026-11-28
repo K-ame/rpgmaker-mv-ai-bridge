@@ -596,7 +596,15 @@ function progressDecision(state: GameState | null): Record<string, unknown> | nu
   // exists. Stop before `advance` could accidentally confirm that UI.
   if (scene === 'map') {
     const mapUi = asRecord(raw.ui);
-    const mapWindows = Array.isArray(mapUi?.windows) ? mapUi.windows : [];
+    const mapWindows = Array.isArray(mapUi?.windows)
+      ? mapUi.windows.filter((value) => {
+        const window = asRecord(value);
+        if (!window) return false;
+        const name = String(window.name || '');
+        if (name === 'Window_NameBox') return false;
+        return window.active === true || window.open === true;
+      })
+      : [];
     if (mapWindows.length) {
       return { type: 'map_ui_required', next_tool: 'select', windows: mapWindows };
     }

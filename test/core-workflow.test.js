@@ -140,6 +140,68 @@ test('progress yields to a custom map UI instead of advancing an open message', 
   assert.deepEqual(calls.map((call) => call.action), ['observe']);
 });
 
+test('progress ignores closed map windows and the display-only name box', async () => {
+  const core = new BridgeCore();
+  const state = {
+    tick: 3,
+    scene: 'map',
+    settled: false,
+    map: { id: 1, name: 'Town', width: 20, height: 20 },
+    player: { x: 2, y: 2, direction: 2, moving: false, transferring: false },
+    message: { active: true, text: 'Welcome.', waiting_for: 'ok', choices: null },
+    choices: null,
+    ui: {
+      scene: 'map',
+      windows: [
+        { name: 'Window_NumberInput', active: false, open: false, visible: true },
+        { name: 'Window_EventItem', active: false, open: false, visible: true },
+        { name: 'Window_NameBox', active: true, open: true, visible: true, index: -1, text: 'Diana' },
+      ],
+    },
+    battle: null,
+    party: null,
+  };
+  const calls = setSession(core, state, async (action, _args, session) => {
+    if (action === 'observe') return envelope('observe', session.state);
+    assert.equal(action, 'advance');
+    const settled = { ...session.state, tick: 4, settled: true, message: null, ui: null };
+    session.state = settled;
+    return envelope('advance', settled, { effect: { pages: ['Welcome.'] } });
+  });
+
+  const result = await core.run('progress', {});
+  assert.equal(result.effect.decision.type, 'map_action_required');
+  assert.deepEqual(calls.map((call) => call.action), ['observe', 'advance', 'observe']);
+});
+
+test('progress still stops at actionable built-in and custom map windows', async () => {
+  for (const window of [
+    { name: 'Window_NumberInput', active: true, open: true, index: 0 },
+    { name: 'Window_EventItem', active: true, open: true, index: 0 },
+    { name: 'Window_MenuCommand', active: true, open: true, index: 0, max_items: 4 },
+    { name: 'CustomItemWindow', active: true, open: true, index: 0, max_items: 3 },
+  ]) {
+    const core = new BridgeCore();
+    const state = {
+      tick: 3,
+      scene: 'map',
+      settled: false,
+      message: { active: true, text: 'Choose.', waiting_for: 'ok' },
+      choices: null,
+      ui: { scene: 'map', windows: [window] },
+      battle: null,
+    };
+    const calls = setSession(core, state, async (action, _args, session) => {
+      assert.equal(action, 'observe');
+      return envelope('observe', session.state);
+    });
+
+    const result = await core.run('progress', {});
+    assert.equal(result.effect.decision.type, 'map_ui_required', window.name);
+    assert.deepEqual(calls.map((call) => call.action), ['observe']);
+  }
+});
+
 test('progress treats an advance timeout as unknown and does not retry', async () => {
   const core = new BridgeCore();
   const dialogue = {

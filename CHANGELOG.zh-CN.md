@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md) | [日本語](CHANGELOG.ja.md)
 
+## v0.3.1
+
+修复 `progress` 在地图场景将已关闭窗口空壳和仅用于显示名称的 `Window_NameBox` 误判为需要操作的 UI。仍会在地图窗口处于打开或激活状态时停下，以便 Agent 处理选项、数字输入、道具选择、菜单和自定义 UI。
+
 ## v0.3.0
 
 一次面向 Agent 游玩工作流的升级：新增推进至决策点的能力、结构化 Campaign 持久化，以及可移植的 RPG Maker MV Player Skill。
